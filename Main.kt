@@ -9,6 +9,8 @@ import java.io.File
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.os.*
 import android.util.Xml
 import android.widget.*
@@ -32,9 +34,13 @@ class MainActivity : Activity() {
     private val gold = Color.parseColor("#F2C14E")
     private val refresh = object : Runnable {
         override fun run() {
-            val r = prefs(this@MainActivity).getString("report", "حالة التطبيق\nضع المفتاح واضغط تشغيل")!!
+            val pr = prefs(this@MainActivity)
+            val target = pr.getString("target", null)
+            val r = "السعر المباشر (كل 10 ثوانٍ)\n${pr.getString("live", "اضغط تشغيل المراقبة")}" +
+                (if (target != null) "\n🔔 تنبيه عند: $target" else "") + "\u0001" +
+                pr.getString("report", "حالة التطبيق\nضع المفتاح واضغط تشغيل")
             if (r != shown) { shown = r; draw(r) }
-            handler.postDelayed(this, 5000)
+            handler.postDelayed(this, 10000)
         }
     }
 
@@ -67,30 +73,73 @@ class MainActivity : Activity() {
         text = t; background = shape(color); setTextColor(ink); textSize = 16f
     }
 
+    private fun redraw() { shown = ""; handler.removeCallbacks(refresh); handler.post(refresh) }
+
+    private fun priceAlert() {
+        val input = EditText(this).apply {
+            hint = "مثال: 3570.50"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        AlertDialog.Builder(this).setTitle("نبهني عند وصول السعر إلى").setView(input)
+            .setPositiveButton("حفظ") { _, _ ->
+                val t = input.text.toString().toDoubleOrNull()
+                val now = prefs(this).getString("price", null)?.toDoubleOrNull()
+                if (t == null || now == null)
+                    Toast.makeText(this, "شغّل المراقبة أولاً واكتب رقماً صحيحاً", Toast.LENGTH_LONG).show()
+                else prefs(this).edit().putString("target", t.toString()).putBoolean("above", t > now).apply()
+                redraw()
+            }
+            .setNegativeButton("إلغاء التنبيه") { _, _ -> prefs(this).edit().remove("target").apply(); redraw() }
+            .show()
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         val key = EditText(this).apply {
             hint = "مفتاح twelvedata.com"
             setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs(this@MainActivity).getString("key", ""))
         }
-        val start = button("تشغيل المراقبة", "#F2C14E", Color.BLACK)
-        val stop = button("إيقاف", "#2A3142", Color.WHITE)
+        val save = button("", "#2A3142", Color.WHITE)
+        fun showKey(edit: Boolean) {
+            key.visibility = if (edit) View.VISIBLE else View.GONE
+            save.text = if (edit) "💾 حفظ المفتاح" else "✅ المفتاح محفوظ - تعديل"
+        }
+        showKey(key.text.isEmpty())
+        save.setOnClickListener {
+            if (key.visibility == View.GONE) showKey(true)
+            else if (key.text.isNotBlank()) {
+                prefs(this).edit().putString("key", key.text.toString().trim()).apply()
+                getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(key.windowToken, 0)
+                key.clearFocus()
+                showKey(false)
+            }
+        }
+        val start = button("▶️ تشغيل المراقبة", "#F2C14E", Color.BLACK)
+        val now = button("🔄 تحديث فوري", "#2A3142", Color.WHITE)
+        val bell = button("🔔 تنبيه السعر", "#2A3142", Color.WHITE)
+        val stop = button("⏹ إيقاف", "#2A3142", Color.WHITE)
         cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(36, 48, 36, 80)
-            listOf(key, start, stop, cards).forEach { addView(it, space()) }
+            isFocusableInTouchMode = true
+            listOf(key, save, start, now, bell, stop, cards).forEach { addView(it, space()) }
         }
         setContentView(ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0E121B")); addView(box) })
+        box.requestFocus()
 
         if (Build.VERSION.SDK_INT >= 33)
             requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
-        start.setOnClickListener {
-            prefs(this).edit().putString("key", key.text.toString().trim()).apply()
-            startForegroundService(Intent(this, GoldService::class.java))
+        start.setOnClickListener { startForegroundService(Intent(this, GoldService::class.java)) }
+        now.setOnClickListener {
+            startForegroundService(Intent(this, GoldService::class.java).setAction("now"))
+            Toast.makeText(this, "جاري التحديث", Toast.LENGTH_SHORT).show()
+            handler.postDelayed({ redraw() }, 4000)
         }
+        bell.setOnClickListener { priceAlert() }
         stop.setOnClickListener { stopService(Intent(this, GoldService::class.java)) }
     }
 
@@ -104,6 +153,9 @@ class Event(val time: Long, val title: String)
 class GoldService : Service() {
     @Volatile private var running = false
     private var worker: Thread? = null
+    private var ticker: Thread? = null
+    @Volatile private var liveFrame: Frame? = null
+    private var manual = 0L
     private var lock: PowerManager.WakeLock? = null
     private val lastSignal = mutableMapOf<Int, Long>()
     private var history = listOf<Bar>()
@@ -124,6 +176,10 @@ class GoldService : Service() {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, n)
 
+        if (running && i?.action == "now" && System.currentTimeMillis() - manual > 60_000) {
+            manual = System.currentTimeMillis()
+            worker?.interrupt()
+        }
         if (!running) {
             running = true
             lock = getSystemService(PowerManager::class.java)
@@ -134,7 +190,14 @@ class GoldService : Service() {
                         save("خطأ: تأكد من المفتاح والإنترنت (${e.javaClass.simpleName})")
                     }
                     val now = System.currentTimeMillis()
-                    try { Thread.sleep(120_000 - now % 120_000 + 8_000) } catch (e: InterruptedException) { break }
+                    try { Thread.sleep(120_000 - now % 120_000 + 8_000) } catch (e: InterruptedException) { if (!running) break }
+                }
+            }.also { it.start() }
+            ticker = Thread {
+                while (running) {
+                    try { tick(JSONObject(fetch("https://api.gold-api.com/price/XAU")).getDouble("price")) }
+                    catch (e: Exception) { }
+                    try { Thread.sleep(10_000) } catch (e: InterruptedException) { break }
                 }
             }.also { it.start() }
         }
@@ -144,6 +207,7 @@ class GoldService : Service() {
     override fun onDestroy() {
         running = false
         worker?.interrupt()
+        ticker?.interrupt()
         lock?.let { if (it.isHeld) it.release() }
     }
 
@@ -335,11 +399,34 @@ class GoldService : Service() {
         return bmp
     }
 
+    private fun savePng(name: String, image: Bitmap) {
+        val tmp = File(filesDir, "$name.${Thread.currentThread().id}")
+        tmp.outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        tmp.renameTo(File(filesDir, name))
+    }
+
+    private fun tick(p: Double) {
+        val pr = prefs(this)
+        val price = String.format(Locale.US, "%.2f", p)
+        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        pr.edit().putString("price", p.toString()).putString("live", "$price  ($time)").apply()
+        val target = pr.getString("target", null)?.toDoubleOrNull()
+        if (target != null && (if (pr.getBoolean("above", true)) p >= target else p <= target)) {
+            alert(5, "🔔 وصل السعر", "الذهب $price (هدف التنبيه $target)")
+            pr.edit().remove("target").apply()
+        }
+        val f = liveFrame ?: return
+        val x = f.b.last()
+        val bars = f.b.dropLast(1) + Bar(x.time, x.open, max(x.high, p), minOf(x.low, p), p)
+        savePng("summary.png", chart(Frame(bars, f.sig, f.atr, f.rsi, f.mid, f.big), 0,
+            "الذهب $price - مباشر 5 د", "آخر تحديث $time"))
+    }
+
     private fun check() {
         val now = System.currentTimeMillis()
         val m1 = bars(1)
         val last = m1.last()
-        if (now - last.time > 600_000) { save("حالة السوق\nمغلق حالياً\nآخر سعر: ${last.close}"); return }
+        if (now - last.time > 600_000) { liveFrame = null; save("حالة السوق\nمغلق حالياً\nآخر سعر: ${last.close}"); return }
         val hour = now / 3_600_000
         if (hour != historyHour) { history = bars(5); historyHour = hour }
         if (hour != newsHour) { updateNews(); newsHour = hour }
@@ -350,6 +437,7 @@ class GoldService : Service() {
             .map { (k, v) -> Bar(k * 300_000, v[0].open, v.maxOf { it.high }, v.minOf { it.low }, v.last().close) }
         val f5 = frame(history + extra, 900_000, 3_600_000, 50, 200)
         val f1 = frame(m1, 300_000, 900_000, 20, 50)
+        liveFrame = f5
 
         val soon = events?.filter { it.time > now - 1_800_000 && it.time < now + 86_400_000 } ?: emptyList()
         val danger = soon.any { abs(it.time - now) < 1_800_000 }
@@ -370,7 +458,7 @@ class GoldService : Service() {
                 val chance = rate(f, abs(v))
                 val text = "الدخول: ${n(price)}\nالوقف: ${n(price - s * 1.5 * f.atr.last())}\nالهدف: ${n(price + s * 1.5 * f.atr.last())}\nنجاح تقديري: $chance"
                 val image = chart(f, s, title, chance)
-                File(filesDir, "chart$tf.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                savePng("chart$tf.png", image)
                 getSystemService(NotificationManager::class.java).notify(if (tf == 1) 4 else 2,
                     Notification.Builder(this, "alert").setSmallIcon(android.R.drawable.ic_dialog_info)
                         .setContentTitle(title).setContentText(text.replace("\n", " | "))
@@ -388,7 +476,7 @@ class GoldService : Service() {
             else soon.joinToString("\n") { "⚠️ ${clock.format(Date(it.time))} ${it.title}" }
         val way = "5 د: ${name[f1.mid.last()]}  |  15 د: ${name[f5.mid.last()]}  |  الساعة: ${name[f5.big.last()]}"
         val overview = chart(f5, 0, "ملخص الذهب ${n(last.close)} - شارت 5 دقائق", way)
-        File(filesDir, "summary.png").outputStream().use { overview.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        savePng("summary.png", overview)
         save(listOf(
             "سعر الذهب\n${n(last.close)}",
             "إشارة الدقيقة\n${prefs(this).getString("signal1", "لا توجد بعد")}",
