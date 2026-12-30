@@ -54,7 +54,7 @@ class MainActivity : Activity() {
             card.addView(label(part.substringBefore("\n"), 18f, gold))
             card.addView(label(part.substringAfter("\n", ""), 16f, Color.WHITE))
             cards.addView(card, space())
-            if (index == 0) listOf("chart1.png", "chart5.png").forEach { name ->
+            if (index == 0) listOf("summary.png", "chart1.png", "chart5.png").forEach { name ->
                 val f = File(filesDir, name)
                 if (f.exists()) cards.addView(ImageView(this).apply {
                     setImageBitmap(BitmapFactory.decodeFile(f.path)); adjustViewBounds = true
@@ -315,7 +315,7 @@ class GoldService : Service() {
         }
         zone(resist, a * 0.3, Color.RED, "المقاومة")
         zone(support, a * 0.3, Color.GREEN, "الدعم")
-        zone(entry, a * 0.2, Color.YELLOW, "منطقة الدخول")
+        if (s != 0) zone(entry, a * 0.2, Color.YELLOW, "منطقة الدخول")
         view.forEachIndexed { i, x ->
             val cx = 20f + i * 13f
             p.color = if (x.close >= x.open) Color.GREEN else Color.RED
@@ -323,15 +323,15 @@ class GoldService : Service() {
             cv.drawLine(cx, y(x.high), cx, y(x.low), p)
             cv.drawRect(cx - 4, y(max(x.open, x.close)), cx + 4, y(minOf(x.open, x.close)) + 1, p)
         }
-        listOf(Triple(tp, Color.CYAN, "الهدف"), Triple(sl, Color.MAGENTA, "الوقف")).forEach {
+        if (s != 0) listOf(Triple(tp, Color.CYAN, "الهدف"), Triple(sl, Color.MAGENTA, "الوقف")).forEach {
             p.color = it.second; p.strokeWidth = 3f
             cv.drawLine(0f, y(it.first), 1080f, y(it.first), p)
             text("${it.third} ${String.format(Locale.US, "%.2f", it.first)}", 1060f, y(it.first) - 8, it.second, 30f)
         }
         val way = if (s == 1) "صاعد" else "هابط"
         text(title, 1060f, 60f, Color.WHITE, 46f)
-        text("السبب: اتجاه $way على الفريم الأكبر، وارتداد أو تقاطع المتوسطات", 1060f, 815f, Color.WHITE, 30f)
-        text("RSI ${f.rsi.last().toInt()}  |  نجاح تقديري: $chance", 1060f, 865f, Color.parseColor("#F2C14E"), 30f)
+        text(if (s == 0) chance else "السبب: اتجاه $way على الفريم الأكبر، وارتداد أو تقاطع المتوسطات", 1060f, 815f, Color.WHITE, 30f)
+        text("RSI ${f.rsi.last().toInt()}" + if (s == 0) "" else "  |  نجاح تقديري: $chance", 1060f, 865f, Color.parseColor("#F2C14E"), 30f)
         return bmp
     }
 
@@ -380,12 +380,15 @@ class GoldService : Service() {
             }
         }
 
-        val recent = f5.b.takeLast(48)
+        val recent = f5.b.takeLast(60)
         val name = mapOf(1 to "صاعد 📈", -1 to "هابط 📉", 0 to "متذبذب ↔️")
         val analysis = "فريم 5 د: ${name[f1.mid.last()]}\nفريم 15 د: ${name[f5.mid.last()]}\nفريم الساعة: ${name[f5.big.last()]}\nالدعم: ${n(recent.minOf { it.low })}\nالمقاومة: ${n(recent.maxOf { it.high })}" +
             if (danger) "\n⚠️ خبر قوي قريب، لا تدخل الآن" else ""
         val calendar = if (events == null) "تعذر جلبها" else if (soon.isEmpty()) "لا أخبار قوية خلال 24 ساعة"
             else soon.joinToString("\n") { "⚠️ ${clock.format(Date(it.time))} ${it.title}" }
+        val way = "5 د: ${name[f1.mid.last()]}  |  15 د: ${name[f5.mid.last()]}  |  الساعة: ${name[f5.big.last()]}"
+        val overview = chart(f5, 0, "ملخص الذهب ${n(last.close)} - شارت 5 دقائق", way)
+        File(filesDir, "summary.png").outputStream().use { overview.compress(Bitmap.CompressFormat.PNG, 100, it) }
         save(listOf(
             "سعر الذهب\n${n(last.close)}",
             "إشارة الدقيقة\n${prefs(this).getString("signal1", "لا توجد بعد")}",
@@ -394,6 +397,12 @@ class GoldService : Service() {
             "أخبار أمريكية مهمة\n$calendar",
             "أخبار الذهب\n$news"
         ).joinToString("\u0001"))
-        if (hour != lastHour) { alert(3, "📊 ذهب ${n(last.close)}", analysis); lastHour = hour }
+        if (hour != lastHour) {
+            getSystemService(NotificationManager::class.java).notify(3,
+                Notification.Builder(this, "alert").setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("📊 ذهب ${n(last.close)}").setContentText(analysis.replace("\n", " | "))
+                    .setStyle(Notification.BigPictureStyle().bigPicture(overview)).build())
+            lastHour = hour
+        }
     }
 }
