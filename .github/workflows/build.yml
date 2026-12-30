@@ -1,1 +1,19 @@
-https://github.com/samisami1995/-/blob/main/%D8%A7%D9%83%D8%AA%D8%A8%20/%20github/workflows/build.yml
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gold-app
+          path: build/outputs/apk/debug/*.apk
