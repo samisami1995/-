@@ -3,6 +3,12 @@ package com.gold.signals
 import android.app.*
 import android.content.*
 import android.content.pm.ServiceInfo
+import android.graphics.*
+import android.graphics.Color
+import java.io.File
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.view.View
 import android.os.*
 import android.util.Xml
 import android.widget.*
@@ -21,33 +27,66 @@ fun prefs(c: Context) = c.getSharedPreferences("gold", Context.MODE_PRIVATE)
 
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var output: TextView
+    private lateinit var cards: LinearLayout
+    private var shown = ""
+    private val gold = Color.parseColor("#F2C14E")
     private val refresh = object : Runnable {
         override fun run() {
-            output.text = prefs(this@MainActivity).getString("report", "لا توجد بيانات بعد")
+            val r = prefs(this@MainActivity).getString("report", "حالة التطبيق\nضع المفتاح واضغط تشغيل")!!
+            if (r != shown) { shown = r; draw(r) }
             handler.postDelayed(this, 5000)
         }
+    }
+
+    private fun shape(color: String) = GradientDrawable().apply { setColor(Color.parseColor(color)); cornerRadius = 36f }
+    private fun space() = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, 28) }
+    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(color); setTextIsSelectable(true); setLineSpacing(0f, 1.25f)
+        textDirection = View.TEXT_DIRECTION_RTL; layoutDirection = View.LAYOUT_DIRECTION_RTL
+    }
+
+    private fun draw(report: String) {
+        cards.removeAllViews()
+        report.split("\u0001").forEachIndexed { index, part ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; background = shape("#1C2230"); setPadding(40, 32, 40, 32)
+            }
+            card.addView(label(part.substringBefore("\n"), 18f, gold))
+            card.addView(label(part.substringAfter("\n", ""), 16f, Color.WHITE))
+            cards.addView(card, space())
+            if (index == 0) listOf("chart1.png", "chart5.png").forEach { name ->
+                val f = File(filesDir, name)
+                if (f.exists()) cards.addView(ImageView(this).apply {
+                    setImageBitmap(BitmapFactory.decodeFile(f.path)); adjustViewBounds = true
+                }, space())
+            }
+        }
+    }
+
+    private fun button(t: String, color: String, ink: Int) = Button(this).apply {
+        text = t; background = shape(color); setTextColor(ink); textSize = 16f
     }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val key = EditText(this).apply {
             hint = "مفتاح twelvedata.com"
+            setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(prefs(this@MainActivity).getString("key", ""))
         }
-        val start = Button(this).apply { text = "تشغيل المراقبة" }
-        val stop = Button(this).apply { text = "إيقاف" }
-        output = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
+        val start = button("تشغيل المراقبة", "#F2C14E", Color.BLACK)
+        val stop = button("إيقاف", "#2A3142", Color.WHITE)
+        cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 120, 40, 120)
-            listOf(key, start, stop, output).forEach { addView(it) }
+            setPadding(36, 48, 36, 80)
+            listOf(key, start, stop, cards).forEach { addView(it, space()) }
         }
-        setContentView(ScrollView(this).apply { addView(box) })
+        setContentView(ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0E121B")); addView(box) })
 
         if (Build.VERSION.SDK_INT >= 33)
             requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
-
         start.setOnClickListener {
             prefs(this).edit().putString("key", key.text.toString().trim()).apply()
             startForegroundService(Intent(this, GoldService::class.java))
@@ -55,7 +94,7 @@ class MainActivity : Activity() {
         stop.setOnClickListener { stopService(Intent(this, GoldService::class.java)) }
     }
 
-    override fun onResume() { super.onResume(); handler.post(refresh) }
+    override fun onResume() { super.onResume(); shown = ""; handler.post(refresh) }
     override fun onPause() { super.onPause(); handler.removeCallbacks(refresh) }
 }
 
@@ -66,7 +105,9 @@ class GoldService : Service() {
     @Volatile private var running = false
     private var worker: Thread? = null
     private var lock: PowerManager.WakeLock? = null
-    private var lastSignal = 0L
+    private val lastSignal = mutableMapOf<Int, Long>()
+    private var history = listOf<Bar>()
+    private var historyHour = 0L
     private var lastHour = 0L
     private var newsHour = 0L
     private var news = "تعذر جلب الأخبار"
@@ -93,7 +134,7 @@ class GoldService : Service() {
                         save("خطأ: تأكد من المفتاح والإنترنت (${e.javaClass.simpleName})")
                     }
                     val now = System.currentTimeMillis()
-                    try { Thread.sleep(300_000 - now % 300_000 + 15_000) } catch (e: InterruptedException) { break }
+                    try { Thread.sleep(120_000 - now % 120_000 + 8_000) } catch (e: InterruptedException) { break }
                 }
             }.also { it.start() }
         }
@@ -128,9 +169,9 @@ class GoldService : Service() {
         try { return c.inputStream.bufferedReader().readText() } finally { c.disconnect() }
     }
 
-    private fun bars(): List<Bar> {
+    private fun bars(tf: Int): List<Bar> {
         val key = prefs(this).getString("key", "")
-        val json = JSONObject(fetch("https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=5min&outputsize=5000&timezone=UTC&apikey=$key"))
+        val json = JSONObject(fetch("https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=${tf}min&outputsize=5000&timezone=UTC&apikey=$key"))
         val v = json.getJSONArray("values")
         val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
         val now = System.currentTimeMillis()
@@ -138,14 +179,14 @@ class GoldService : Service() {
             val o = v.getJSONObject(it)
             Bar(f.parse(o.getString("datetime"))!!.time, o.getDouble("open"), o.getDouble("high"),
                 o.getDouble("low"), o.getDouble("close"))
-        }.filter { it.time + 300_000 <= now }
+        }.filter { it.time + tf * 60_000L <= now }
     }
 
     // عناوين أخبار الذهب ومواعيد أخبار الدولار القوية (تحدث كل ساعة)
     private fun updateNews() {
         try {
             val p = Xml.newPullParser()
-            p.setInput(fetch("https://news.google.com/rss/search?q=gold+price+XAUUSD+when:1d&hl=en-US&gl=US&ceid=US:en").reader())
+            p.setInput(fetch("https://news.google.com/rss/search?q=%D8%A3%D8%B3%D8%B9%D8%A7%D8%B1+%D8%A7%D9%84%D8%B0%D9%87%D8%A8+when:1d&hl=ar&gl=AE&ceid=AE:ar").reader())
             val titles = mutableListOf<String>()
             var inItem = false
             while (p.next() != XmlPullParser.END_DOCUMENT && titles.size < 5) {
@@ -171,64 +212,188 @@ class GoldService : Service() {
     }
     private fun ema(x: List<Double>, n: Int) = ema(x, 2.0 / (n + 1))
 
-    private fun trend(closes: List<Double>): Int {
-        val p = closes.last()
-        val e50 = ema(closes, 50).last()
-        val e200 = ema(closes, 200).last()
-        return if (p > e200 && e50 > e200) 1 else if (p < e200 && e50 < e200) -1 else 0
+    // اتجاه فريم أكبر من الشموع المغلقة فقط
+    private fun trends(b: List<Bar>, ms: Long, fastN: Int, slowN: Int): IntArray {
+        val keys = mutableListOf<Long>()
+        val closes = mutableListOf<Double>()
+        b.forEach {
+            val k = it.time / ms
+            if (keys.isEmpty() || keys.last() != k) { keys.add(k); closes.add(it.close) }
+            else closes[closes.lastIndex] = it.close
+        }
+        val f = ema(closes, fastN)
+        val s = ema(closes, slowN)
+        var j = 0
+        return IntArray(b.size) { i ->
+            while (keys[j] != b[i].time / ms) j++
+            val p = j - 1
+            if (p < 0) 0 else if (closes[p] > s[p] && f[p] > s[p]) 1
+            else if (closes[p] < s[p] && f[p] < s[p]) -1 else 0
+        }
     }
 
-    private fun check() {
-        val b = bars()
-        val now = System.currentTimeMillis()
-        val last = b.last()
-        if (now - last.time > 1_200_000) { save("السوق مغلق حالياً\nآخر سعر: ${last.close}"); return }
-        val hour = now / 3_600_000
-        if (hour != newsHour) { updateNews(); newsHour = hour }
+    class Frame(val b: List<Bar>, val sig: IntArray, val atr: DoubleArray, val rsi: DoubleArray,
+                val mid: IntArray, val big: IntArray)
 
+    private fun frame(b: List<Bar>, midMs: Long, bigMs: Long, bigFast: Int, bigSlow: Int): Frame {
         val c = b.map { it.close }
         val fast = ema(c, 9)
         val slow = ema(c, 21)
         val diff = c.indices.map { if (it == 0) 0.0 else c[it] - c[it - 1] }
-        val up = ema(diff.map { max(it, 0.0) }, 1.0 / 14).last()
-        val down = ema(diff.map { max(-it, 0.0) }, 1.0 / 14).last()
-        val rsi = if (up + down == 0.0) 50.0 else 100 * up / (up + down)
-        val tr = b.indices.map {
-            val prev = if (it == 0) b[0].close else b[it - 1].close
-            maxOf(b[it].high - b[it].low, abs(b[it].high - prev), abs(b[it].low - prev))
+        val up = ema(diff.map { max(it, 0.0) }, 1.0 / 14)
+        val down = ema(diff.map { max(-it, 0.0) }, 1.0 / 14)
+        val rsi = DoubleArray(c.size) { if (up[it] + down[it] == 0.0) 50.0 else 100 * up[it] / (up[it] + down[it]) }
+        val atr = ema(b.indices.map {
+            val p = if (it == 0) b[0].close else b[it - 1].close
+            maxOf(b[it].high - b[it].low, abs(b[it].high - p), abs(b[it].low - p))
+        }, 1.0 / 14)
+        val mid = trends(b, midMs, 20, 50)
+        val big = trends(b, bigMs, bigFast, bigSlow)
+        val sig = IntArray(c.size) { i ->
+            val s = mid[i]
+            if (i == 0 || s == 0) 0 else {
+                val x = b[i]
+                val cross = s * (fast[i] - slow[i]) > 0 && s * (fast[i - 1] - slow[i - 1]) <= 0
+                val touch = if (s == 1) x.low <= fast[i] else x.high >= fast[i]
+                val bounce = touch && s * (x.close - fast[i]) > 0 && s * (x.close - x.open) > 0 &&
+                    s * (fast[i] - slow[i]) > 0
+                val r = if (s == 1) rsi[i] else 100 - rsi[i]
+                if ((cross || bounce) && r in 45.0..70.0) s * (if (big[i] == s && r <= 65.0) 2 else 1) else 0
+            }
         }
-        val atr = ema(tr, 1.0 / 14).last()
+        return Frame(b, sig, atr, rsi, mid, big)
+    }
 
-        // الاتجاه من الساعات المغلقة فقط
-        val hourly = b.filter { it.time / 3_600_000 < last.time / 3_600_000 }
-            .groupBy { it.time / 3_600_000 }.values.map { it.last().close }
-        val t = trend(hourly)
-        val name = mapOf(1 to "صاعد 📈", -1 to "هابط 📉", 0 to "غير واضح ↔️")
+    // نسبة تقديرية من صفقات سابقة بنفس النوع، مع خصم سبريد 0.30
+    private fun rate(f: Frame, level: Int): String {
+        var i = 300
+        var n = 0
+        var wins = 0
+        var net = 0.0
+        while (i < f.b.size - 1) {
+            if (abs(f.sig[i]) != level) { i++; continue }
+            val s = if (f.sig[i] > 0) 1 else -1
+            val entry = f.b[i + 1].open
+            val d = 1.5 * f.atr[i]
+            var j = i + 1
+            while (j < f.b.size) {
+                val x = f.b[j]
+                val lose = if (s == 1) x.low <= entry - d else x.high >= entry + d
+                val win = if (s == 1) x.high >= entry + d else x.low <= entry - d
+                if (lose || win) { n++; if (!lose) wins++; net += (if (lose) -d else d) - 0.3; break }
+                j++
+            }
+            i = j + 1
+        }
+        return if (n < 20) "غير معروفة (عينة قليلة: $n)"
+        else "${100 * wins / n}% من $n صفقة، الصافي ${String.format(Locale.US, "%+.0f", net)}$"
+    }
+
+    private fun chart(f: Frame, s: Int, title: String, chance: String): Bitmap {
+        val bmp = Bitmap.createBitmap(1080, 900, Bitmap.Config.ARGB_8888)
+        val cv = Canvas(bmp)
+        cv.drawColor(Color.parseColor("#0E121B"))
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val view = f.b.takeLast(60)
+        val a = f.atr.last()
+        val entry = view.last().close
+        val sl = entry - s * 1.5 * a
+        val tp = entry + s * 1.5 * a
+        val support = view.minOf { it.low }
+        val resist = view.maxOf { it.high }
+        val lo = minOf(support, sl, tp) - a * 0.5
+        val hi = maxOf(resist, sl, tp) + a * 0.5
+        fun y(v: Double) = (130 + (hi - v) / (hi - lo) * 640).toFloat()
+        fun text(t: String, x: Float, yy: Float, color: Int, size: Float) {
+            p.color = color; p.textSize = size; p.textAlign = Paint.Align.RIGHT
+            cv.drawText(t, x, yy, p)
+        }
+        fun zone(v: Double, half: Double, color: Int, name: String) {
+            p.color = color; p.alpha = 60
+            cv.drawRect(0f, y(v + half), 1080f, y(v - half), p)
+            text("$name ${String.format(Locale.US, "%.2f", v)}", 1060f, y(v) + 10, color, 30f)
+        }
+        zone(resist, a * 0.3, Color.RED, "المقاومة")
+        zone(support, a * 0.3, Color.GREEN, "الدعم")
+        zone(entry, a * 0.2, Color.YELLOW, "منطقة الدخول")
+        view.forEachIndexed { i, x ->
+            val cx = 20f + i * 13f
+            p.color = if (x.close >= x.open) Color.GREEN else Color.RED
+            p.strokeWidth = 2f
+            cv.drawLine(cx, y(x.high), cx, y(x.low), p)
+            cv.drawRect(cx - 4, y(max(x.open, x.close)), cx + 4, y(minOf(x.open, x.close)) + 1, p)
+        }
+        listOf(Triple(tp, Color.CYAN, "الهدف"), Triple(sl, Color.MAGENTA, "الوقف")).forEach {
+            p.color = it.second; p.strokeWidth = 3f
+            cv.drawLine(0f, y(it.first), 1080f, y(it.first), p)
+            text("${it.third} ${String.format(Locale.US, "%.2f", it.first)}", 1060f, y(it.first) - 8, it.second, 30f)
+        }
+        val way = if (s == 1) "صاعد" else "هابط"
+        text(title, 1060f, 60f, Color.WHITE, 46f)
+        text("السبب: اتجاه $way على الفريم الأكبر، وارتداد أو تقاطع المتوسطات", 1060f, 815f, Color.WHITE, 30f)
+        text("RSI ${f.rsi.last().toInt()}  |  نجاح تقديري: $chance", 1060f, 865f, Color.parseColor("#F2C14E"), 30f)
+        return bmp
+    }
+
+    private fun check() {
+        val now = System.currentTimeMillis()
+        val m1 = bars(1)
+        val last = m1.last()
+        if (now - last.time > 600_000) { save("حالة السوق\nمغلق حالياً\nآخر سعر: ${last.close}"); return }
+        val hour = now / 3_600_000
+        if (hour != historyHour) { history = bars(5); historyHour = hour }
+        if (hour != newsHour) { updateNews(); newsHour = hour }
+
+        // نكمل شموع 5 دقائق من شموع الدقيقة
+        val extra = m1.groupBy { it.time / 300_000 }
+            .filter { (k, _) -> k * 300_000 > history.last().time && (k + 1) * 300_000 <= now }
+            .map { (k, v) -> Bar(k * 300_000, v[0].open, v.maxOf { it.high }, v.minOf { it.low }, v.last().close) }
+        val f5 = frame(history + extra, 900_000, 3_600_000, 50, 200)
+        val f1 = frame(m1, 300_000, 900_000, 20, 50)
 
         val soon = events?.filter { it.time > now - 1_800_000 && it.time < now + 86_400_000 } ?: emptyList()
         val danger = soon.any { abs(it.time - now) < 1_800_000 }
         val clock = SimpleDateFormat("HH:mm", Locale.US)
-        val calendar = if (events == null) "تعذر جلب المفكرة الاقتصادية"
-            else if (soon.isEmpty()) "لا أخبار قوية للدولار خلال 24 ساعة"
-            else soon.joinToString("\n") { "⚠️ ${clock.format(Date(it.time))} ${it.title}" }
+        fun n(x: Double) = String.format(Locale.US, "%.2f", x)
 
-        val i = c.size - 1
-        val buy = fast[i] > slow[i] && fast[i - 1] <= slow[i - 1] && t == 1 && rsi in 50.0..68.0
-        val sell = fast[i] < slow[i] && fast[i - 1] >= slow[i - 1] && t == -1 && rsi in 32.0..50.0
-        if ((buy || sell) && !danger && last.time != lastSignal) {
-            val s = if (buy) 1 else -1
-            val text = "الدخول: %.2f\nوقف الخسارة: %.2f\nالهدف: %.2f\nإشارة غير مضمونة"
-                .format(Locale.US, last.close, last.close - s * 1.5 * atr, last.close + s * 1.5 * atr)
-            alert(2, if (buy) "🟢 شراء ذهب" else "🔴 بيع ذهب", text)
-            prefs(this).edit().putString("signal", "${clock.format(Date(now))} ${if (buy) "شراء" else "بيع"}\n$text").apply()
-            lastSignal = last.time
+        listOf(1 to f1, 5 to f5).forEach { (tf, f) ->
+            val i = f.sig.lastIndex
+            val k = if (f.sig[i] != 0) i else if (tf == 1) i - 1 else i
+            val v = f.sig[k]
+            val t = f.b[k].time
+            val wait = if (tf == 1) 600_000 else 1_800_000
+            if (v != 0 && !danger && t - (lastSignal[tf] ?: 0L) >= wait) {
+                val s = if (v > 0) 1 else -1
+                val price = f.b.last().close
+                val title = (if (s == 1) "🟢 شراء" else "🔴 بيع") +
+                    (if (abs(v) == 2) " قوية" else " سريعة") + " - فريم $tf د"
+                val chance = rate(f, abs(v))
+                val text = "الدخول: ${n(price)}\nالوقف: ${n(price - s * 1.5 * f.atr.last())}\nالهدف: ${n(price + s * 1.5 * f.atr.last())}\nنجاح تقديري: $chance"
+                val image = chart(f, s, title, chance)
+                File(filesDir, "chart$tf.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                getSystemService(NotificationManager::class.java).notify(if (tf == 1) 4 else 2,
+                    Notification.Builder(this, "alert").setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle(title).setContentText(text.replace("\n", " | "))
+                        .setStyle(Notification.BigPictureStyle().bigPicture(image)).build())
+                prefs(this).edit().putString("signal$tf", "$title (${clock.format(Date(now))})\n$text").apply()
+                lastSignal[tf] = t
+            }
         }
 
-        val recent = b.takeLast(12)
-        val summary = "السعر: %.2f (%+.2f آخر ساعة)\nأعلى: %.2f | أدنى: %.2f\nاتجاه الساعة: %s\nRSI: %.0f"
-            .format(Locale.US, last.close, last.close - recent[0].open,
-                recent.maxOf { it.high }, recent.minOf { it.low }, name[t], rsi)
-        save("$summary\n\nآخر إشارة:\n${prefs(this).getString("signal", "لا توجد")}\n\nالمفكرة:\n$calendar\n\nالأخبار:\n$news")
-        if (hour != lastHour) { alert(3, "📊 ملخص الذهب", "$summary\n$calendar"); lastHour = hour }
+        val recent = f5.b.takeLast(48)
+        val name = mapOf(1 to "صاعد 📈", -1 to "هابط 📉", 0 to "متذبذب ↔️")
+        val analysis = "فريم 5 د: ${name[f1.mid.last()]}\nفريم 15 د: ${name[f5.mid.last()]}\nفريم الساعة: ${name[f5.big.last()]}\nالدعم: ${n(recent.minOf { it.low })}\nالمقاومة: ${n(recent.maxOf { it.high })}" +
+            if (danger) "\n⚠️ خبر قوي قريب، لا تدخل الآن" else ""
+        val calendar = if (events == null) "تعذر جلبها" else if (soon.isEmpty()) "لا أخبار قوية خلال 24 ساعة"
+            else soon.joinToString("\n") { "⚠️ ${clock.format(Date(it.time))} ${it.title}" }
+        save(listOf(
+            "سعر الذهب\n${n(last.close)}",
+            "إشارة الدقيقة\n${prefs(this).getString("signal1", "لا توجد بعد")}",
+            "إشارة 5 دقائق\n${prefs(this).getString("signal5", "لا توجد بعد")}",
+            "التحليل\n$analysis",
+            "أخبار أمريكية مهمة\n$calendar",
+            "أخبار الذهب\n$news"
+        ).joinToString("\u0001"))
+        if (hour != lastHour) { alert(3, "📊 ذهب ${n(last.close)}", analysis); lastHour = hour }
     }
 }
